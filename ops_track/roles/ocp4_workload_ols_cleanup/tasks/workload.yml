@@ -1,39 +1,72 @@
 ---
-# The upstream OLS role (agnosticd.ai_workloads.ocp4_workload_ols) defaults
-# ocp4_workload_ai_platform: azure which creates an OLSConfig automatically.
-# We can't undefine that variable from agnosticv (role defaults always apply).
-# Instead, this cleanup role runs immediately after OLS and deletes the
-# OLSConfig. What remains on the cluster:
-#   - Operator: installed and running (lightspeed-operator CSV)
-#   - Secret: azure-api-keys with Azure OpenAI credentials
-#   - Namespace: openshift-lightspeed
-# Students follow openshift-lightspeed.adoc to create the OLSConfig manually.
+# The upstream OLS role (agnosticd.ai_workloads.ocp4_workload_ols) creates an
+# OLSConfig connected to the workshop LLM backend. This role runs at the END
+# of the workload list (see _ols_workloads in the agnosticv catalog config)
+# so the OLS container images finish pulling while the rest of the workshop
+# deploys. It validates that Lightspeed actually became ready and LEAVES IT
+# RUNNING - students open the module and Lightspeed is already available,
+# matching how RHACS and ACM are handled in this workshop.
+#
+# What remains on the cluster after the deploy:
+#   - Operator, OLSConfig, and all OLS workloads: running and ready
+#   - Secret with the LLM credentials: intact
+#
+# If Lightspeed never becomes ready the deploy still succeeds (one module
+# must not block the others), but a loud warning with the app-server's
+# recent log output is printed to the job log so the failure is visible.
 
-- name: Delete OLSConfig created by upstream role
-  kubernetes.core.k8s:
+- name: Wait for the OLSConfig to report ApiReady
+  kubernetes.core.k8s_info:
     api_version: ols.openshift.io/v1alpha1
     kind: OLSConfig
-    name: cluster
-    state: absent
-  register: r_olsconfig_delete
+    name: "{{ ols_cleanup_olsconfig_name | default('cluster') }}"
+  register: r_olsconfig
+  until: >-
+    r_olsconfig.resources | length > 0
+    and r_olsconfig.resources[0].status is defined
+    and r_olsconfig.resources[0].status.conditions is defined
+    and r_olsconfig.resources[0].status.conditions
+        | selectattr('type', 'equalto', 'ApiReady')
+        | selectattr('status', 'equalto', 'True')
+        | list | length > 0
+  retries: "{{ ols_cleanup_readiness_retries | default(90) }}"
+  delay: "{{ ols_cleanup_readiness_delay | default(10) }}"
   ignore_errors: true
 
-- name: Wait for OLS pods to terminate
-  when: r_olsconfig_delete is changed
-  kubernetes.core.k8s_info:
-    api_version: v1
-    kind: Pod
+- name: Record whether Lightspeed became ready
+  ansible.builtin.set_fact:
+    ols_cleanup_ready: >-
+      {{ r_olsconfig.resources | length > 0
+         and r_olsconfig.resources[0].status is defined
+         and r_olsconfig.resources[0].status.conditions is defined
+         and r_olsconfig.resources[0].status.conditions
+             | selectattr('type', 'equalto', 'ApiReady')
+             | selectattr('status', 'equalto', 'True')
+             | list | length > 0 }}
+
+- name: Fetch recent app-server errors for the warning
+  when: not ols_cleanup_ready
+  kubernetes.core.k8s_log:
     namespace: openshift-lightspeed
     label_selectors:
-    - app.kubernetes.io/managed-by=lightspeed-operator
-  register: r_ols_pods
-  until: r_ols_pods.resources | length == 0
-  retries: 30
-  delay: 5
+    - app.kubernetes.io/component=application-server
+    container: lightspeed-service-api
+  register: r_ols_appserver_log
   ignore_errors: true
 
-- name: OLS cleanup status
-  debug:
+- name: WARN - OpenShift Lightspeed did not become ready
+  when: not ols_cleanup_ready
+  ansible.builtin.debug:
     msg: >-
-      OLSConfig {{ 'deleted - operator installed, secrets intact, students will create config manually'
-      if r_olsconfig_delete is changed else 'not found - nothing to clean up' }}.
+      WARNING: OpenShift Lightspeed did NOT become ready during the deploy.
+      The OLSConfig was left in place; students will hit a broken module 13.
+      Check the OLSConfig conditions (oc get olsconfig cluster -o yaml) and
+      the app-server logs. Recent app-server output:
+      {{ (r_ols_appserver_log.log_lines | default([]))[-15:] | join(' | ') }}
+
+- name: OLS deployment status
+  ansible.builtin.debug:
+    msg: >-
+      {{ 'Lightspeed is ready and left running for students - no cleanup needed'
+         if ols_cleanup_ready
+         else 'Lightspeed NOT ready - see the warning above; config left in place for diagnosis' }}.
