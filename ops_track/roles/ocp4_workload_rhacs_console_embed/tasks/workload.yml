@@ -13,6 +13,10 @@
 #   push a node over its ephemeral-storage eviction threshold and cause kubelet
 #   to evict unrelated pods on that node (observed: it evicted openshift-lightspeed
 #   pods, not scanner-db itself).
+# Update (2026-12-09): RHACS 4.10.12's bundled CVE database restore lands at
+#   ~14GB, which exceeded the original 14Gi limit and put scanner-db in a
+#   permanent eviction loop. Values raised accordingly (verified live: pod
+#   stable at 14G usage under a 20Gi limit, zero evictions).
 #
 # Fix:
 #   Patch spec.scanner.db.resources on the Central CR so the scheduler can
@@ -36,11 +40,11 @@
               requests:
                 cpu: 200m
                 memory: 512Mi
-                ephemeral-storage: 9Gi
+                ephemeral-storage: 12Gi
               limits:
                 cpu: "2"
                 memory: 4Gi
-                ephemeral-storage: 14Gi
+                ephemeral-storage: 20Gi
 
 # Patching the CR causes the RHACS Operator to recreate the scanner-db pod
 # (Recreate strategy), which re-restores the bundled CVE vulnerability
