@@ -433,6 +433,16 @@
 # opm server starts in ~10s. Pre-creating here is safe because install_operator
 # uses kubernetes.core.k8s state:present (merge patch), which preserves fields
 # not in its template.
+#
+# A loop entry may set "tag" to pin that CatalogSource to a different snapshot
+# than the shared ocp4_workload_catalogsource_tag. The entry's tag MUST match
+# the image the corresponding workload's install_operator applies: if the two
+# differ, install_operator's merge patch restarts the catalog pod on a new
+# image while OLM may still resolve the workload's Subscription against the
+# old catalog content. The subscription then chases a stale CSV version and
+# install_operator's "Wait until CSV is installed" fails (resources: []) even
+# though the operator eventually installs. See lightspeed below for the
+# currently diverging entry.
 # ==============================================================================
 
 - name: Ensure namespaces exist for snapshot CatalogSources
@@ -461,7 +471,7 @@
         namespace: "{{ item.namespace }}"
       spec:
         sourceType: grpc
-        image: "{{ ocp4_workload_catalogsource_image }}:{{ ocp4_workload_catalogsource_tag }}"
+        image: "{{ ocp4_workload_catalogsource_image }}:{{ item.tag | default(ocp4_workload_catalogsource_tag) }}"
         displayName: "{{ item.name }}"
         publisher: Red Hat AgnosticD
         priority: -500
@@ -480,6 +490,7 @@
       namespace: metallb-system
     - name: redhat-operators-snapshot-lightspeed
       namespace: openshift-marketplace
+      tag: "{{ ocp4_workload_days_ops_track_lightspeed_catalog_tag }}"
   loop_control:
     label: "{{ item.name }}"
   ignore_errors: true
