@@ -48,10 +48,38 @@
 
 # Patching the CR causes the RHACS Operator to recreate the scanner-db pod
 # (Recreate strategy), which re-restores the bundled CVE vulnerability
-# database on startup - this takes 5-10 minutes. Wait for it to come back
-# healthy so a bad resource value fails this workload run loudly instead of
-# silently leaving scanner-db broken for the rest of provisioning.
-- name: Wait for scanner-db pod to be ready after resource patch
+# database into its emptyDir on every startup. The restore is IO-bound: 400-560s
+# on healthy storage, but 653s observed on cluster w4g2g (Dec 11) with shared
+# external Ceph under platform load.
+#
+# The wait must not fail on elapsed time alone: the original 10 minute budget
+# failed that deploy even though the pod went ready two minutes later, and the
+# abort skipped every later workload. Instead the wait ends as soon as the pod
+# is ready OR is clearly broken, and a broken pod fails the run immediately:
+#   - 3 or more Failed/Evicted scanner-db pods (the ephemeral-storage eviction
+#     loop seen on 8t9bp and 7jjk8), or
+#   - a container or init container that has restarted 2 or more times
+#     (CrashLoopBackOff, OOMKilled, init crash).
+# A single eviction or restart is tolerated because the operator replaces the
+# pod. The retry ceiling (rhacs_scanner_db_ready_retries x _delay, default
+# 120 x 15s = 30 minutes) is a backstop and also fails the run.
+- name: Wait for scanner-db pod to become ready or clearly broken
+  vars:
+    _sdb_all: "{{ r_scanner_db_pod.resources | default([]) }}"
+    _sdb_live: "{{ _sdb_all | rejectattr('metadata.deletionTimestamp', 'defined') | list }}"
+    _sdb_statuses: >-
+      {{ (_sdb_live | selectattr('status.containerStatuses', 'defined')
+            | map(attribute='status.containerStatuses') | list | flatten)
+         + (_sdb_live | selectattr('status.initContainerStatuses', 'defined')
+            | map(attribute='status.initContainerStatuses') | list | flatten) }}
+    _sdb_ready: >-
+      {{ (_sdb_live | selectattr('status.phase', 'equalto', 'Running')
+            | selectattr('status.containerStatuses', 'defined')
+            | map(attribute='status.containerStatuses') | map('first')
+            | selectattr('ready') | list | length) > 0 }}
+    _sdb_broken: >-
+      {{ (_sdb_all | selectattr('status.phase', 'equalto', 'Failed') | list | length) >= 3
+         or (_sdb_statuses | selectattr('restartCount', 'ge', 2) | list | length) > 0 }}
   kubernetes.core.k8s_info:
     api_version: v1
     kind: Pod
@@ -59,12 +87,45 @@
     label_selectors:
       - app=scanner-db
   register: r_scanner_db_pod
-  until: >-
-    r_scanner_db_pod.resources | length > 0 and
-    r_scanner_db_pod.resources[0].status.phase == 'Running' and
-    r_scanner_db_pod.resources[0].status.containerStatuses[0].ready
-  retries: 40
-  delay: 15
+  until: _sdb_ready | bool or _sdb_broken | bool
+  retries: "{{ rhacs_scanner_db_ready_retries | default(120) }}"
+  delay: "{{ rhacs_scanner_db_ready_delay | default(15) }}"
+
+- name: Collect scanner-db diagnostics before failing
+  when: not (_sdb_final_ready | bool)
+  vars:
+    _sdb_final_ready: >-
+      {{ (r_scanner_db_pod.resources | default([])
+            | rejectattr('metadata.deletionTimestamp', 'defined')
+            | selectattr('status.phase', 'equalto', 'Running')
+            | selectattr('status.containerStatuses', 'defined')
+            | map(attribute='status.containerStatuses') | map('first')
+            | selectattr('ready') | list | length) > 0 }}
+  kubernetes.core.k8s_log:
+    namespace: stackrox
+    label_selectors:
+      - app=scanner-db
+    container: init-db
+  register: r_scanner_db_init_log
+  ignore_errors: true  # diagnostics only; the next task fails the run
+
+- name: Fail if scanner-db did not become ready
+  vars:
+    _sdb_pods: "{{ r_scanner_db_pod.resources | default([]) }}"
+  when: >-
+    (_sdb_pods | rejectattr('metadata.deletionTimestamp', 'defined')
+       | selectattr('status.phase', 'equalto', 'Running')
+       | selectattr('status.containerStatuses', 'defined')
+       | map(attribute='status.containerStatuses') | map('first')
+       | selectattr('ready') | list | length) == 0
+  ansible.builtin.fail:
+    msg: >-
+      scanner-db did not become ready after the resource patch.
+      Pods: {{ _sdb_pods | map(attribute='metadata.name') | list }}.
+      Phases: {{ _sdb_pods | map(attribute='status.phase') | list }}.
+      Failed/evicted pods: {{ _sdb_pods | selectattr('status.phase', 'equalto', 'Failed') | list | length }}.
+      Recent init-db output:
+      {{ (r_scanner_db_init_log.log_lines | default([]))[-10:] | join(' | ') }}
 
 # ==============================================================================
 # Patch RHACS Central route: passthrough → reencrypt for Showroom iframe
