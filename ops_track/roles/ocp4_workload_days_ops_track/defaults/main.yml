@@ -7,6 +7,20 @@ silent: false
 # optional components (LVMS, OLS demo pod).
 
 # -------------------------------------------------------------------
+# Snapshot CatalogSource pre-creation
+# The pre-create task stamps every snapshot CatalogSource with
+# ocp4_workload_catalogsource_image:ocp4_workload_catalogsource_tag
+# (provided by the catalog item). Lightspeed diverges: the OLS workload
+# installs from a newer snapshot than the cluster-version-era shared tag,
+# so this tag must match ocp4_workload_ols_catalog_snapshot_image_tag set
+# by the catalog item. A mismatch makes install_operator's merge patch
+# restart the catalog pod while OLM resolves the OLS Subscription against
+# the old catalog content — the subscription chases a stale CSV and the
+# install fails despite the operator installing fine.
+# -------------------------------------------------------------------
+ocp4_workload_days_ops_track_lightspeed_catalog_tag: "{{ ocp4_workload_catalogsource_tag }}"
+
+# -------------------------------------------------------------------
 # NooBaa resource reduction (optional)
 # Patches the StorageCluster CR to reduce NooBaa core and endpoint CPU/memory.
 # The propagation chain is:
