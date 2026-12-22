@@ -1372,7 +1372,7 @@
     fi
     echo ""
     echo "--- Expected containers exist? ---"
-    for CNAME in nginx content wetty; do
+    for CNAME in content wetty; do
       FOUND=$(oc get deployment showroom -n {{ showroom_namespace }} \
         -o jsonpath="{.spec.template.spec.containers[?(@.name==\"$CNAME\")].name}" 2>/dev/null)
       if [ "$FOUND" = "$CNAME" ]; then
@@ -1415,10 +1415,10 @@
             - name: npm-cache
               emptyDir: {}
             containers:
-            - name: nginx
-              envFrom:
-              - configMapRef:
-                  name: workshop-vars
+            # No patch for the proxy container: chart 2.2.0+ replaced nginx with
+            # traefik, and the proxy never consumed workshop-vars anyway. A
+            # strategic merge cannot include an entry for a container that may
+            # not exist - it would add a new container with no image (422).
             - name: content
               envFrom:
               - configMapRef:
@@ -1467,7 +1467,7 @@
             ro = ' [readOnly]' if m.get('readOnly') else ''
             print(f\"  mount: {m['name']} -> {m['mountPath']}{sp}{ro}\")" 2>&1 || true
     echo ""
-    echo "=== ENVFROM (should show workshop-vars on nginx, content, wetty) ==="
+    echo "=== ENVFROM (should show workshop-vars on content, wetty) ==="
     oc get deployment showroom -n $NS -o json | python3 -c "
     import json,sys; d=json.load(sys.stdin)
     for c in d['spec']['template']['spec'].get('containers',[]):
